@@ -26,6 +26,7 @@
 | --- | --- | --- |
 | `PDCP_CHUNK_PARALLELISM` | auto (≈`NumCPU`) | Number of chunks from a single scan to run in parallel. `0` or unset → auto-detect from CPU. See [docs/adaptive-chunk-parallelism.md](adaptive-chunk-parallelism.md). |
 | `PDCP_SCAN_PARALLELISM` | `1` | Number of distinct scans this agent will hold open at once. |
+| `PDCP_CHUNK_DRAIN_TIMEOUT` | `60s` | When a scan ends or the agent shuts down, how long to wait for in-flight chunks after cancelling them. Chunks still running after this are abandoned so the agent can take new work. Go duration (`30s`, `2m`). |
 
 ### Local storage
 

@@ -5,6 +5,7 @@ package envconfig
 
 import (
 	"os"
+	"time"
 
 	envutil "github.com/projectdiscovery/utils/env"
 )
@@ -83,6 +84,22 @@ func ChunkParallelism() string { return envutil.GetEnvOrDefault(KeyChunkParallel
 // ScanParallelism returns PDCP_SCAN_PARALLELISM or "1".
 func ScanParallelism() string {
 	return envutil.GetEnvOrDefault(KeyScanParallelism, DefaultScanParallelism)
+}
+
+const (
+	KeyChunkDrainTimeout     = "PDCP_CHUNK_DRAIN_TIMEOUT"
+	DefaultChunkDrainTimeout = 60 * time.Second
+)
+
+// ChunkDrainTimeout bounds how long a finished chunk consumer waits for
+// in-flight chunks after cancelling them, before abandoning them.
+// Unparseable or non-positive values use the default.
+func ChunkDrainTimeout() time.Duration {
+	d := envutil.GetEnvOrDefault(KeyChunkDrainTimeout, DefaultChunkDrainTimeout)
+	if d <= 0 {
+		return DefaultChunkDrainTimeout
+	}
+	return d
 }
 
 // ---------- Local storage (agentdb) ----------

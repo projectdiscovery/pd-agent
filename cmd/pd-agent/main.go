@@ -851,6 +851,8 @@ func (r *Runner) handleHealthCheck(ctx context.Context, method string, data []by
 		}
 	}
 	hc.TasksRunning = len(tasks)
+	hc.AbandonedChunks = natsrpc.AbandonedChunks()
+	hc.Health, hc.HealthReason = healthStatus(tasks, hc.AbandonedChunks, natsrpc.LastChunkProgress(), time.Now())
 
 	if hc.TasksRunning == 0 && time.Since(r.agentStartTime) > time.Minute {
 		hc.Idle = true
@@ -863,6 +865,31 @@ func (r *Runner) handleHealthCheck(ctx context.Context, method string, data []by
 	}
 
 	return hc, nil
+}
+
+// stalledTaskThreshold is 3x the nuclei chunk hard cap (20m); a task with no
+// chunk starting or finishing for that long is most likely stuck.
+const stalledTaskThreshold = time.Hour
+
+// healthStatus reports "degraded" when chunk goroutines outlived their task or
+// a running task has made no chunk progress for stalledTaskThreshold.
+func healthStatus(tasks []agentdb.Task, abandonedChunks int64, lastChunkProgress, now time.Time) (string, string) {
+	if abandonedChunks > 0 {
+		return "degraded", fmt.Sprintf("%d abandoned chunk(s) still running after their task was released", abandonedChunks)
+	}
+	if len(tasks) == 0 {
+		return "ok", ""
+	}
+	lastProgress := lastChunkProgress
+	for _, t := range tasks {
+		if t.StartedAt.After(lastProgress) {
+			lastProgress = t.StartedAt
+		}
+	}
+	if stalled := now.Sub(lastProgress); stalled > stalledTaskThreshold {
+		return "degraded", fmt.Sprintf("no chunk progress for %s with %d task(s) running", stalled.Round(time.Minute), len(tasks))
+	}
+	return "ok", ""
 }
 
 func (r *Runner) handleDebug(ctx context.Context, method string, data []byte) (any, error) {
