@@ -52,7 +52,7 @@ jobs:
   build-image:
     name: Build Image
     needs: [lint]
-    runs-on: ubuntu-latest-16-cores
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
