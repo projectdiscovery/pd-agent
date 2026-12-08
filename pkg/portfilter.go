@@ -3,6 +3,7 @@ package pkg
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/projectdiscovery/naabu/v2/pkg/result"
 	"github.com/projectdiscovery/naabu/v2/pkg/runner"
 	"github.com/projectdiscovery/nuclei/v3/pkg/catalog/config"
+	"github.com/projectdiscovery/pd-agent/pkg/envconfig"
 	"github.com/projectdiscovery/pd-agent/pkg/runtools"
 	mapsutil "github.com/projectdiscovery/utils/maps"
 	sliceutil "github.com/projectdiscovery/utils/slice"
@@ -141,6 +143,11 @@ func runNaabuScan(ctx context.Context, targets []string, ports []string, scanID,
 
 	portStr := strings.Join(ports, ",")
 
+	timeout := envconfig.PrefilterTimeout()
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	slog.Info("naabu prefilter: running",
 		"scan_id", scanID, "chunk_id", chunkID,
 		"targets", targets, "ports", portStr)
@@ -183,6 +190,12 @@ func runNaabuScan(ctx context.Context, targets []string, ports []string, scanID,
 			"scan_id", scanID,
 			"chunk_id", chunkID,
 			"status", err)
+	}
+	// naabu returns partial results and a nil error when cancelled.
+	if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		slog.Warn("naabu prefilter: timed out",
+			"scan_id", scanID, "chunk_id", chunkID, "timeout", timeout, "targets", len(targets))
+		return nil, fmt.Errorf("naabu prefilter timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 
 	mu.Lock()
