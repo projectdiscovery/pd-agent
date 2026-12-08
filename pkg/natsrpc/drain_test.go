@@ -1,0 +1,161 @@
+package natsrpc
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/projectdiscovery/pd-agent/pkg/agentproto"
+	"github.com/projectdiscovery/pd-agent/pkg/envconfig"
+	"github.com/projectdiscovery/pd-agent/pkg/resourceprofile"
+)
+
+const drainTestConsumer = "drain-test"
+
+type drainRun struct {
+	js      jetstream.JetStream
+	sem     *resourceprofile.ResizableSemaphore
+	started chan struct{}
+	done    chan error
+}
+
+// startDrainRun publishes one chunk and runs ConsumeChunks with processFn in
+// the background, returning once the chunk is being processed.
+func startDrainRun(t *testing.T, ctx context.Context, processFn func(ctx context.Context, chunk *ChunkMessage) error) *drainRun {
+	t.Helper()
+	ns := startJetStreamServer(t)
+	_, js := jsConnect(t, ns)
+	createStream(t, js, testStreamName, []string{testGroupPrefix + ".>"})
+	chunkSubject := testGroupPrefix + ".scan-drain.chunks"
+	publishChunk(t, js, chunkSubject, &agentproto.ScanRequest{
+		ChunkID: "c1",
+		Targets: map[string]int64{"target.example.com": 0},
+	})
+
+	r := &drainRun{
+		js:      js,
+		sem:     resourceprofile.NewResizableSemaphore(1, 1),
+		started: make(chan struct{}),
+		done:    make(chan error, 1),
+	}
+	go func() {
+		r.done <- ConsumeChunks(ctx, js, testStreamName, drainTestConsumer, chunkSubject, 1, r.sem, nil,
+			func(ctx context.Context, chunk *ChunkMessage) error {
+				close(r.started)
+				return processFn(ctx, chunk)
+			})
+	}()
+	select {
+	case <-r.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("chunk never started")
+	}
+	return r
+}
+
+func (r *drainRun) deleteConsumer(t *testing.T) {
+	t.Helper()
+	if err := r.js.DeleteConsumer(context.Background(), testStreamName, drainTestConsumer); err != nil {
+		t.Fatalf("delete consumer: %v", err)
+	}
+}
+
+func (r *drainRun) waitReturn(t *testing.T, within time.Duration, wantErr error) {
+	t.Helper()
+	select {
+	case err := <-r.done:
+		if !errors.Is(err, wantErr) {
+			t.Errorf("ConsumeChunks returned %v, want %v", err, wantErr)
+		}
+	case <-time.After(within):
+		t.Fatalf("ConsumeChunks did not return within %s", within)
+	}
+}
+
+// Regression: a chunk that ignored cancellation after the server deleted the
+// consumer kept ConsumeChunks waiting forever, so the agent never went idle.
+func TestConsumeChunks_ConsumerDeleted_ChunkIgnoresCancel_ReturnsWithinBound(t *testing.T) {
+	t.Setenv(envconfig.KeyChunkDrainTimeout, "200ms")
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	r := startDrainRun(t, context.Background(), func(ctx context.Context, _ *ChunkMessage) error {
+		<-release
+		return nil
+	})
+	timeoutsBefore := DrainTimeouts()
+	r.deleteConsumer(t)
+	// Fetch waits up to 5s before the deletion is noticed; the bound adds 200ms.
+	r.waitReturn(t, 10*time.Second, nil)
+
+	if got := DrainTimeouts() - timeoutsBefore; got != 1 {
+		t.Errorf("drain timeouts = %d, want 1", got)
+	}
+	if got := AbandonedChunks(); got != 1 {
+		t.Errorf("abandoned chunks = %d, want 1", got)
+	}
+	// The abandoned chunk's slot is freed so the next task is not starved.
+	acquireCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := r.sem.Acquire(acquireCtx); err != nil {
+		t.Fatalf("semaphore slot not released for abandoned chunk: %v", err)
+	}
+
+	// The late finish must not release the slot a second time or go negative.
+	unblock()
+	waitFor(t, func() bool { return AbandonedChunks() == 0 })
+	if err := r.sem.Acquire(acquireCtx); err == nil {
+		t.Fatal("late-finishing abandoned chunk released its semaphore slot twice")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestConsumeChunks_ShutdownChunkIgnoresCancel_ReturnsWithinBound(t *testing.T) {
+	t.Setenv(envconfig.KeyChunkDrainTimeout, "200ms")
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := startDrainRun(t, ctx, func(ctx context.Context, _ *ChunkMessage) error {
+		<-release
+		return nil
+	})
+	cancel()
+	// Fetch notices ctx only after its 5s max wait; the bound then applies
+	// twice (natural drain, then after cancelling).
+	r.waitReturn(t, 10*time.Second, context.Canceled)
+	unblock()
+	waitFor(t, func() bool { return AbandonedChunks() == 0 })
+}
+
+func TestConsumeChunks_ConsumerDeleted_ChunkHonoursCancel_DrainsNormally(t *testing.T) {
+	t.Setenv(envconfig.KeyChunkDrainTimeout, "1m")
+	r := startDrainRun(t, context.Background(), func(ctx context.Context, _ *ChunkMessage) error {
+		<-ctx.Done()
+		return nil
+	})
+	timeoutsBefore := DrainTimeouts()
+	r.deleteConsumer(t)
+	r.waitReturn(t, 10*time.Second, nil)
+	if got := DrainTimeouts() - timeoutsBefore; got != 0 {
+		t.Errorf("drain timeouts = %d, want 0 for a chunk that honours cancel", got)
+	}
+	if got := AbandonedChunks(); got != 0 {
+		t.Errorf("abandoned chunks = %d, want 0", got)
+	}
+}
