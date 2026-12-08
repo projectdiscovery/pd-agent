@@ -1,6 +1,7 @@
 package natsrpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -326,6 +329,8 @@ func ConsumeChunks(
 				drainTimeouts.Add(1)
 				slog.Warn("chunk consumer: in-flight chunks ignored cancellation, abandoning them and releasing the task",
 					"stream", streamName, "subject", chunkSubject, "timeout", drainTimeout, "abandoned_chunks", abandoned)
+				slog.Warn("chunk consumer: stacks of abandoned chunks",
+					"stream", streamName, "subject", chunkSubject, "stacks", chunkStacks(maxChunkStackBytes))
 				return
 			case <-t.C:
 				if scanCtx.Err() != nil {
@@ -492,6 +497,30 @@ func (c *chunkSlots) abandon(sem *resourceprofile.ResizableSemaphore) int {
 		}
 	}
 	return n
+}
+
+const maxChunkStackBytes = 32 << 10
+
+// chunkStacks returns the stacks of goroutines currently running a chunk,
+// truncated to maxBytes.
+func chunkStacks(maxBytes int) string {
+	var all bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&all, 2); err != nil {
+		return "goroutine dump failed: " + err.Error()
+	}
+	var out strings.Builder
+	for _, g := range strings.Split(all.String(), "\n\n") {
+		if !strings.Contains(g, "natsrpc.processChunkMsg(") {
+			continue
+		}
+		if out.Len()+len(g) > maxBytes {
+			out.WriteString("[truncated]")
+			break
+		}
+		out.WriteString(g)
+		out.WriteString("\n\n")
+	}
+	return out.String()
 }
 
 // isConsumerOrStreamGone reports a server-side delete: retrying will spin forever.

@@ -1,8 +1,11 @@
 package natsrpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -157,5 +160,56 @@ func TestConsumeChunks_ConsumerDeleted_ChunkHonoursCancel_DrainsNormally(t *test
 	}
 	if got := AbandonedChunks(); got != 0 {
 		t.Errorf("abandoned chunks = %d, want 0", got)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func stuckInTestStep(release <-chan struct{}) { <-release }
+
+// Regression: when the drain gave up on a stuck chunk, nothing recorded where
+// the chunk was stuck, so the hang could never be traced back to a step.
+func TestConsumeChunks_DrainTimeout_LogsStuckChunkStack(t *testing.T) {
+	t.Setenv(envconfig.KeyChunkDrainTimeout, "200ms")
+	logs := &syncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() {
+		unblock()
+		waitFor(t, func() bool { return AbandonedChunks() == 0 })
+	})
+
+	r := startDrainRun(t, context.Background(), func(ctx context.Context, _ *ChunkMessage) error {
+		stuckInTestStep(release)
+		return nil
+	})
+	r.deleteConsumer(t)
+	r.waitReturn(t, 10*time.Second, nil)
+
+	out := logs.String()
+	if !strings.Contains(out, "stuckInTestStep") {
+		t.Fatalf("drain timeout log does not name the stuck function; logs:\n%s", out)
+	}
+	if strings.Contains(out, "goroutine profile:") {
+		t.Fatal("log contains the full goroutine profile header; want only chunk stacks")
 	}
 }
