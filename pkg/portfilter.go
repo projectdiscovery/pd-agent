@@ -108,10 +108,7 @@ func FilterTargetsByTemplatePorts(ctx context.Context, targetsFile, templatesFil
 	if len(hosts) > 0 && len(mergedPorts) > 0 {
 		hostPorts, err = runNaabuScan(ctx, hosts, mergedPorts, scanID, chunkID)
 		if err != nil {
-			slog.Warn("Naabu scan failed",
-				"scan_id", scanID,
-				"chunk_id", chunkID,
-				"error", err)
+			return nil, nil, fmt.Errorf("naabu prefilter: %w", err)
 		}
 	}
 
