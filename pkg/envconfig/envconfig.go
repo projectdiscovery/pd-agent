@@ -102,6 +102,33 @@ func ChunkDrainTimeout() time.Duration {
 	return d
 }
 
+const (
+	KeyEnumChunkTimeout     = "PDCP_ENUM_CHUNK_TIMEOUT"
+	DefaultEnumChunkTimeout = 60 * time.Minute
+
+	KeyPrefilterTimeout     = "PDCP_PREFILTER_TIMEOUT"
+	DefaultPrefilterTimeout = 10 * time.Minute
+)
+
+// EnumChunkTimeout is the hard limit for one enumeration chunk.
+// Unparseable or non-positive values use the default.
+func EnumChunkTimeout() time.Duration {
+	return positiveDuration(KeyEnumChunkTimeout, DefaultEnumChunkTimeout)
+}
+
+// PrefilterTimeout is the hard limit for one naabu port prefilter run.
+// Unparseable or non-positive values use the default.
+func PrefilterTimeout() time.Duration {
+	return positiveDuration(KeyPrefilterTimeout, DefaultPrefilterTimeout)
+}
+
+func positiveDuration(key string, def time.Duration) time.Duration {
+	if d := envutil.GetEnvOrDefault(key, def); d > 0 {
+		return d
+	}
+	return def
+}
+
 // ---------- Local storage (agentdb) ----------
 
 const (

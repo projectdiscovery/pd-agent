@@ -1790,7 +1790,15 @@ func (r *Runner) executeEnumeration(ctx context.Context, enumID, chunkID string,
 		Id: chunkID,
 	}
 
-	taskResult, outputFiles, err := pkg.Run(ctx, task)
+	timeout := envconfig.EnumChunkTimeout()
+	enumCtx, enumCancel := context.WithTimeout(ctx, timeout)
+	defer enumCancel()
+
+	taskResult, outputFiles, err := pkg.Run(enumCtx, task)
+	if ctx.Err() == nil && errors.Is(enumCtx.Err(), context.DeadlineExceeded) {
+		slog.Error("Enumeration chunk hit its time limit",
+			"enum_id", enumID, "chunk_id", chunkID, "timeout", timeout, "assets", len(assets), "error", err)
+	}
 	if err != nil {
 		r.logHelper("ERROR", fmt.Sprintf("Enumeration execution failed: %v", err))
 		return
