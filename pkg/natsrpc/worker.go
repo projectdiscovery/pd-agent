@@ -375,9 +375,17 @@ func ConsumeChunks(
 			// while waiting for a processing slot.
 			stopHeartbeat := StartHeartbeat(ctx, msg, defaultHeartbeatInterval)
 
-			if err := sem.Acquire(ctx); err != nil {
+			gone, err := acquireUnlessConsumerGone(ctx, sem, consumer)
+			if err != nil {
 				stopHeartbeat()
 				return err
+			}
+			if gone {
+				stopHeartbeat()
+				slog.Info("chunk consumer: deleted while waiting for a processing slot, cancelling in-flight chunks",
+					"stream", streamName, "subject", chunkSubject)
+				scanCancel()
+				return nil
 			}
 			inflightWg.Add(1)
 			slot := inflight.add()
@@ -521,6 +529,43 @@ func chunkStacks(maxBytes int) string {
 		out.WriteString("\n\n")
 	}
 	return out.String()
+}
+
+// consumerGonePollInterval is how often a blocked slot wait checks for a server-side delete.
+var consumerGonePollInterval = 2 * time.Second
+
+// acquireUnlessConsumerGone waits for a processing slot and reports gone when the server
+// deletes the consumer first. When chunks that ignore cancellation hold every slot, Acquire
+// never returns on its own, so without this the bounded drain never starts.
+func acquireUnlessConsumerGone(ctx context.Context, sem *resourceprofile.ResizableSemaphore, consumer jetstream.Consumer) (gone bool, err error) {
+	acquireCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var deleted atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		t := time.NewTicker(consumerGonePollInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-acquireCtx.Done():
+				return
+			case <-t.C:
+				if _, err := consumer.Info(acquireCtx); err != nil && isConsumerOrStreamGone(err) {
+					deleted.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err = sem.Acquire(acquireCtx)
+	cancel()
+	<-watchDone
+	if err != nil && deleted.Load() && ctx.Err() == nil {
+		return true, nil
+	}
+	return false, err
 }
 
 // isConsumerOrStreamGone reports a server-side delete: retrying will spin forever.

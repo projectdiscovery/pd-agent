@@ -213,3 +213,75 @@ func TestConsumeChunks_DrainTimeout_LogsStuckChunkStack(t *testing.T) {
 		t.Fatal("log contains the full goroutine profile header; want only chunk stacks")
 	}
 }
+
+// Regression: with every processing slot held by a chunk that ignored
+// cancellation, the fetch loop waited for a slot on the parent ctx and never
+// saw the server delete the consumer, so the bounded drain never started and
+// the task was never released.
+func TestConsumeChunks_ConsumerDeletedWhileWaitingForSlot_ReturnsWithinBound(t *testing.T) {
+	t.Setenv(envconfig.KeyChunkDrainTimeout, "200ms")
+	prevPoll := consumerGonePollInterval
+	consumerGonePollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { consumerGonePollInterval = prevPoll })
+
+	ns := startJetStreamServer(t)
+	_, js := jsConnect(t, ns)
+	createStream(t, js, testStreamName, []string{testGroupPrefix + ".>"})
+	chunkSubject := testGroupPrefix + ".scan-slots.chunks"
+	for _, id := range []string{"c1", "c2"} {
+		publishChunk(t, js, chunkSubject, &agentproto.ScanRequest{
+			ChunkID: id,
+			Targets: map[string]int64{id + ".example.com": 0},
+		})
+	}
+
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() {
+		unblock()
+		waitFor(t, func() bool { return AbandonedChunks() == 0 })
+	})
+	started := make(chan string, 2)
+	sem := resourceprofile.NewResizableSemaphore(1, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- ConsumeChunks(context.Background(), js, testStreamName, drainTestConsumer, chunkSubject, 1, sem, nil,
+			func(ctx context.Context, chunk *ChunkMessage) error {
+				started <- chunk.ChunkID
+				<-release
+				return nil
+			})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first chunk never started")
+	}
+	// The loop fetches the second chunk and blocks waiting for the only slot.
+	waitFor(t, func() bool {
+		info, err := js.Consumer(context.Background(), testStreamName, drainTestConsumer)
+		if err != nil {
+			return false
+		}
+		ci, err := info.Info(context.Background())
+		return err == nil && ci.NumAckPending == 2
+	})
+	if err := js.DeleteConsumer(context.Background(), testStreamName, drainTestConsumer); err != nil {
+		t.Fatalf("delete consumer: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ConsumeChunks returned %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ConsumeChunks did not return within 10s while waiting for a slot")
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("chunk %s started after the consumer was deleted", id)
+	default:
+	}
+}
