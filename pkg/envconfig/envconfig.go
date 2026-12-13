@@ -5,6 +5,7 @@ package envconfig
 
 import (
 	"os"
+	"time"
 
 	envutil "github.com/projectdiscovery/utils/env"
 )
@@ -83,6 +84,49 @@ func ChunkParallelism() string { return envutil.GetEnvOrDefault(KeyChunkParallel
 // ScanParallelism returns PDCP_SCAN_PARALLELISM or "1".
 func ScanParallelism() string {
 	return envutil.GetEnvOrDefault(KeyScanParallelism, DefaultScanParallelism)
+}
+
+const (
+	KeyChunkDrainTimeout     = "PDCP_CHUNK_DRAIN_TIMEOUT"
+	DefaultChunkDrainTimeout = 60 * time.Second
+)
+
+// ChunkDrainTimeout bounds how long a finished chunk consumer waits for
+// in-flight chunks after cancelling them, before abandoning them.
+// Unparseable or non-positive values use the default.
+func ChunkDrainTimeout() time.Duration {
+	d := envutil.GetEnvOrDefault(KeyChunkDrainTimeout, DefaultChunkDrainTimeout)
+	if d <= 0 {
+		return DefaultChunkDrainTimeout
+	}
+	return d
+}
+
+const (
+	KeyEnumChunkTimeout     = "PDCP_ENUM_CHUNK_TIMEOUT"
+	DefaultEnumChunkTimeout = 60 * time.Minute
+
+	KeyPrefilterTimeout     = "PDCP_PREFILTER_TIMEOUT"
+	DefaultPrefilterTimeout = 10 * time.Minute
+)
+
+// EnumChunkTimeout is the hard limit for one enumeration chunk.
+// Unparseable or non-positive values use the default.
+func EnumChunkTimeout() time.Duration {
+	return positiveDuration(KeyEnumChunkTimeout, DefaultEnumChunkTimeout)
+}
+
+// PrefilterTimeout is the hard limit for one naabu port prefilter run.
+// Unparseable or non-positive values use the default.
+func PrefilterTimeout() time.Duration {
+	return positiveDuration(KeyPrefilterTimeout, DefaultPrefilterTimeout)
+}
+
+func positiveDuration(key string, def time.Duration) time.Duration {
+	if d := envutil.GetEnvOrDefault(key, def); d > 0 {
+		return d
+	}
+	return def
 }
 
 // ---------- Local storage (agentdb) ----------

@@ -43,6 +43,10 @@ type HealthCheckData struct {
 	ActiveEnums  []string `json:"active_enums,omitempty"`
 	Idle         bool     `json:"idle"`                 // true if idle > 1 min
 	IdleSince    string   `json:"idle_since,omitempty"` // RFC3339 timestamp if idle > 1 min
+	// Health is "ok" or "degraded"; HealthReason says why when degraded.
+	Health          string `json:"health"`
+	HealthReason    string `json:"health_reason,omitempty"`
+	AbandonedChunks int64  `json:"abandoned_chunks,omitempty"`
 }
 
 // LogsRequest is the payload for the "logs" RPC method.

@@ -1,6 +1,7 @@
 package natsrpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/projectdiscovery/pd-agent/pkg/agentproto"
+	"github.com/projectdiscovery/pd-agent/pkg/envconfig"
 	"github.com/projectdiscovery/pd-agent/pkg/resourceprofile"
 	"google.golang.org/protobuf/proto"
 )
@@ -278,6 +282,7 @@ func ConsumeChunks(
 	}
 
 	var inflightWg sync.WaitGroup
+	var inflight chunkSlots
 	// scanCtx is detached from ctx so an agent SIGTERM lets chunks drain. It
 	// is cancelled explicitly when the consumer is deleted server-side, which
 	// makes in-flight nuclei bail mid-template.
@@ -291,6 +296,19 @@ func ConsumeChunks(
 			inflightWg.Wait()
 			close(drainDone)
 		}()
+		drainTimeout := envconfig.ChunkDrainTimeout()
+		var cancelDeadline, shutdownDeadline <-chan time.Time
+		// The fetch loop already cancels scanCtx when it sees the consumer deleted.
+		if scanCtx.Err() != nil {
+			cancelDeadline = time.After(drainTimeout)
+		}
+		cancelAndWait := func() {
+			scanCancel()
+			if cancelDeadline == nil {
+				cancelDeadline = time.After(drainTimeout)
+			}
+		}
+		ctxDone := ctx.Done()
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
 		for {
@@ -298,13 +316,30 @@ func ConsumeChunks(
 			case <-drainDone:
 				scanCancel()
 				return
+			case <-ctxDone:
+				ctxDone = nil
+				shutdownDeadline = time.After(drainTimeout)
+			case <-shutdownDeadline:
+				shutdownDeadline = nil
+				slog.Warn("chunk consumer: shutdown drain timed out, cancelling in-flight chunks",
+					"stream", streamName, "subject", chunkSubject, "timeout", drainTimeout)
+				cancelAndWait()
+			case <-cancelDeadline:
+				abandoned := inflight.abandon(sem)
+				drainTimeouts.Add(1)
+				slog.Warn("chunk consumer: in-flight chunks ignored cancellation, abandoning them and releasing the task",
+					"stream", streamName, "subject", chunkSubject, "timeout", drainTimeout, "abandoned_chunks", abandoned)
+				slog.Warn("chunk consumer: stacks of abandoned chunks",
+					"stream", streamName, "subject", chunkSubject, "stacks", chunkStacks(maxChunkStackBytes))
+				return
 			case <-t.C:
+				if scanCtx.Err() != nil {
+					continue
+				}
 				if _, err := consumer.Info(ctx); err != nil && isConsumerOrStreamGone(err) {
 					slog.Info("chunk consumer: deleted during drain, cancelling in-flight chunks",
 						"stream", streamName, "subject", chunkSubject)
-					scanCancel()
-					<-drainDone
-					return
+					cancelAndWait()
 				}
 			}
 		}
@@ -340,18 +375,28 @@ func ConsumeChunks(
 			// while waiting for a processing slot.
 			stopHeartbeat := StartHeartbeat(ctx, msg, defaultHeartbeatInterval)
 
-			if err := sem.Acquire(ctx); err != nil {
+			gone, err := acquireUnlessConsumerGone(ctx, sem, consumer)
+			if err != nil {
 				stopHeartbeat()
 				return err
 			}
+			if gone {
+				stopHeartbeat()
+				slog.Info("chunk consumer: deleted while waiting for a processing slot, cancelling in-flight chunks",
+					"stream", streamName, "subject", chunkSubject)
+				scanCancel()
+				return nil
+			}
 			inflightWg.Add(1)
+			slot := inflight.add()
 			go func(m jetstream.Msg, stopHB context.CancelFunc) {
 				defer inflightWg.Done()
-				defer sem.Release()
+				defer inflight.finish(slot, sem)
 				defer stopHB()
-				processCtx := scanCtx
+				touchChunkProgress()
 				start := time.Now()
-				processChunkMsg(processCtx, m, chunkSubject, processFn)
+				processChunkMsg(scanCtx, m, chunkSubject, processFn)
+				touchChunkProgress()
 				if scaler != nil {
 					scaler.RecordChunkDuration(time.Since(start))
 				}
@@ -384,6 +429,143 @@ func ConsumeChunks(
 			}
 		}
 	}
+}
+
+var (
+	drainTimeouts     atomic.Int64
+	abandonedChunks   atomic.Int64
+	lastChunkProgress atomic.Int64
+)
+
+// DrainTimeouts counts chunk consumers that gave up waiting for in-flight
+// chunks after cancelling them.
+func DrainTimeouts() int64 { return drainTimeouts.Load() }
+
+// AbandonedChunks is the number of chunk goroutines still running after their
+// consumer gave up on them.
+func AbandonedChunks() int64 { return abandonedChunks.Load() }
+
+// LastChunkProgress is when a chunk last started or finished, or zero if none has.
+func LastChunkProgress() time.Time {
+	nanos := lastChunkProgress.Load()
+	if nanos == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nanos)
+}
+
+func touchChunkProgress() { lastChunkProgress.Store(time.Now().UnixNano()) }
+
+const (
+	slotRunning int32 = iota
+	slotFinished
+	slotAbandoned
+)
+
+// chunkSlots tracks in-flight chunks so that exactly one of the chunk
+// goroutine or the drain timeout releases each semaphore slot.
+type chunkSlots struct {
+	mu    sync.Mutex
+	slots map[*atomic.Int32]struct{}
+}
+
+func (c *chunkSlots) add() *atomic.Int32 {
+	slot := new(atomic.Int32)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.slots == nil {
+		c.slots = make(map[*atomic.Int32]struct{})
+	}
+	c.slots[slot] = struct{}{}
+	return slot
+}
+
+func (c *chunkSlots) finish(slot *atomic.Int32, sem *resourceprofile.ResizableSemaphore) {
+	c.mu.Lock()
+	delete(c.slots, slot)
+	c.mu.Unlock()
+	if slot.CompareAndSwap(slotRunning, slotFinished) {
+		sem.Release()
+		return
+	}
+	abandonedChunks.Add(-1)
+}
+
+// abandon frees the semaphore slot of every chunk still running so the next
+// task is not starved by a goroutine that may never return.
+func (c *chunkSlots) abandon(sem *resourceprofile.ResizableSemaphore) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for slot := range c.slots {
+		if slot.CompareAndSwap(slotRunning, slotAbandoned) {
+			abandonedChunks.Add(1)
+			sem.Release()
+			n++
+		}
+	}
+	return n
+}
+
+const maxChunkStackBytes = 32 << 10
+
+// chunkStacks returns the stacks of goroutines currently running a chunk,
+// truncated to maxBytes.
+func chunkStacks(maxBytes int) string {
+	var all bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&all, 2); err != nil {
+		return "goroutine dump failed: " + err.Error()
+	}
+	var out strings.Builder
+	for _, g := range strings.Split(all.String(), "\n\n") {
+		if !strings.Contains(g, "natsrpc.processChunkMsg(") {
+			continue
+		}
+		if out.Len()+len(g) > maxBytes {
+			out.WriteString("[truncated]")
+			break
+		}
+		out.WriteString(g)
+		out.WriteString("\n\n")
+	}
+	return out.String()
+}
+
+// consumerGonePollInterval is how often a blocked slot wait checks for a server-side delete.
+var consumerGonePollInterval = 2 * time.Second
+
+// acquireUnlessConsumerGone waits for a processing slot and reports gone when the server
+// deletes the consumer first. When chunks that ignore cancellation hold every slot, Acquire
+// never returns on its own, so without this the bounded drain never starts.
+func acquireUnlessConsumerGone(ctx context.Context, sem *resourceprofile.ResizableSemaphore, consumer jetstream.Consumer) (gone bool, err error) {
+	acquireCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var deleted atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		t := time.NewTicker(consumerGonePollInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-acquireCtx.Done():
+				return
+			case <-t.C:
+				if _, err := consumer.Info(acquireCtx); err != nil && isConsumerOrStreamGone(err) {
+					deleted.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err = sem.Acquire(acquireCtx)
+	cancel()
+	<-watchDone
+	if err != nil && deleted.Load() && ctx.Err() == nil {
+		return true, nil
+	}
+	return false, err
 }
 
 // isConsumerOrStreamGone reports a server-side delete: retrying will spin forever.

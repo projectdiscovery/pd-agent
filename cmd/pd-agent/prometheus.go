@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/pd-agent/pkg/envconfig"
+	"github.com/projectdiscovery/pd-agent/pkg/natsrpc"
 )
 
 // startPrometheusServer exposes /metrics (Prometheus text format) and /healthz
@@ -95,6 +96,16 @@ func (r *Runner) servePrometheusMetrics(w http.ResponseWriter, _ *http.Request) 
 		"pdagent_group_collection_errors_total",
 		"Total consumer-info read failures since process start.",
 		float64(g.CollectionErrors))
+
+	writeCounter(w,
+		"pdagent_chunk_drain_timeouts_total",
+		"Chunk consumers that released their task because in-flight chunks ignored cancellation.",
+		float64(natsrpc.DrainTimeouts()))
+
+	writeGauge(w,
+		"pdagent_abandoned_chunks",
+		"Chunk goroutines still running after their task was released.",
+		float64(natsrpc.AbandonedChunks()))
 }
 
 func writeGauge(w io.Writer, name, help string, value float64) {
